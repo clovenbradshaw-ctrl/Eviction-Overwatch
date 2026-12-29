@@ -2779,6 +2779,20 @@ async function fetchSnapshot(onProgress) {
     cases[docket] = obj.data;
   }
   if (!Object.keys(cases).length) throw new Error('feed returned no cases');
+
+  // Filings newer than the main feed, pushed to this repo by the collector on
+  // hyphae. They carry no tenant names, addresses or map points. The main
+  // feed wins wherever it already has the docket.
+  try {
+    const extra = await fetch('data/new_filings.ndjson', { cache: 'no-cache' });
+    if (extra.ok) {
+      for (const line of (await extra.text()).split('\n')) {
+        if (!line) continue;
+        const o = JSON.parse(line);
+        if (o.docket && o.data && !cases[o.docket]) cases[o.docket] = o.data;
+      }
+    }
+  } catch (e) { console.warn('[new filings]', e); }
   return cases;
 }
 
