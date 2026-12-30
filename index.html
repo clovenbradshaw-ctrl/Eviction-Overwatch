@@ -2742,7 +2742,7 @@ const FEED_REFETCH_MS = 10 * 60 * 1000;
 // Fetch the feed and resolve it to { docket: dataRecord }. Each line is one
 // case shaped as a chain INS op; we ignore `op`, key off `docket`, and keep
 // `data` verbatim (ENC: values included — decrypted later, on unlock).
-async function fetchSnapshot(onProgress) {
+async function readFeed(onProgress) {
   const r = await fetch(FEED_URL);
   if (!r.ok) throw new Error(`HTTP ${r.status}: feed`);
 
@@ -2768,6 +2768,45 @@ async function fetchSnapshot(onProgress) {
   } else {
     text = await r.text();
   }
+  return text;
+}
+
+// The compact copy: data/base.json names it and its hash. The browser stores it under that
+// name in Cache Storage and does not download it again until the hash changes.
+async function readBase(onProgress) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('no gzip here');
+  const at = await (await fetch('data/base.json', { cache: 'no-cache' })).json();
+  const store = self.caches ? await caches.open('eviction-base') : null;
+  const kept = store && await store.match(at.url);
+  let bytes = kept ? await kept.arrayBuffer() : null;
+  if (!bytes) {
+    const r = await fetch(at.url);
+    if (!r.ok) throw new Error(`HTTP ${r.status}: base`);
+    const reader = r.body.getReader(), parts = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value); got += value.length;
+      if (onProgress) onProgress(got, at.bytes);
+    }
+    bytes = await new Blob(parts).arrayBuffer();
+    const sum = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(x => x.toString(16).padStart(2, '0')).join('');
+    if (sum !== at.sha256) throw new Error('base does not match its hash');
+    if (store) {
+      for (const k of await store.keys()) await store.delete(k);
+      await store.put(at.url, new Response(bytes)).catch(() => {});
+    }
+  }
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+}
+
+async function fetchSnapshot(onProgress) {
+  // This browser's own copy first: the whole history, kept once, then only new filings.
+  // Anything wrong with it and the main feed is read as before.
+  let text;
+  try { text = await readBase(onProgress); }
+  catch (e) { console.warn('[base]', e); text = await readFeed(onProgress); }
 
   const cases = {};
   for (const line of text.split('\n')) {
